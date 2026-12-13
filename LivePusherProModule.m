@@ -7,7 +7,28 @@
 //
 
 #import "LivePusherProModule.h"
-#import "LivePusherPro-Swift.h"
+
+// Swift 侧已用 @objc(LPPEngine) 固定了 ObjC 名字，这里手写声明即可，
+// 不再依赖 Xcode 自动生成的 LivePusherPro-Swift.h（云编译里该头不参与编译顺序）。
+@interface LPPEngine : NSObject
++ (instancetype)shared;
+- (void)startPreview:(NSDictionary *)options completion:(void (^)(NSDictionary *))completion;
+- (void)startPush:(NSDictionary *)options completion:(void (^)(NSDictionary *))completion;
+- (void)stopPush;
+- (void)stopAll;
+- (void)switchCamera:(void (^)(NSDictionary *))completion;
+- (void)setZoom:(double)factor completion:(void (^)(NSDictionary *))completion;
+- (void)getZoomRange:(void (^)(NSDictionary *))completion;
+- (void)tapFocusWithX:(double)x y:(double)y completion:(void (^)(NSDictionary *))completion;
+- (void)resetContinuousFocus;
+- (void)setExposureBias:(float)bias completion:(void (^)(NSDictionary *))completion;
+- (void)setTorch:(BOOL)on completion:(void (^)(NSDictionary *))completion;
+- (void)setMuted:(BOOL)muted;
+- (void)setVideoConfig:(NSDictionary *)options completion:(void (^)(NSDictionary *))completion;
+- (void)setBeauty:(NSDictionary *)options completion:(void (^)(NSDictionary *))completion;
+- (void)setQuality:(NSDictionary *)options completion:(void (^)(NSDictionary *))completion;
+- (NSDictionary *)status;
+@end
 
 @implementation LivePusherProModule
 

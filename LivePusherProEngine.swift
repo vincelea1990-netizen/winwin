@@ -51,6 +51,7 @@ public enum LPPQuality: String {
     }
 }
 
+@objc(LPPEngine)
 @objcMembers
 public class LPPEngine: NSObject {
 
