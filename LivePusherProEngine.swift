@@ -12,6 +12,45 @@ import AVFoundation
 import UIKit
 import HaishinKit
 
+/// 三档清晰度：超清 / 高清 / 流畅（放在类外，避免 @objcMembers 推断）
+public enum LPPQuality: String {
+    case superHD = "super"
+    case high = "high"
+    case smooth = "smooth"
+
+    var spec: (width: Int, height: Int, fps: Int, bitrate: Int) {
+        switch self {
+        case .superHD: return (1080, 1920, 30, 5000)
+        case .high:    return (1080, 1920, 24, 3000)
+        case .smooth:  return (720, 1280, 24, 2000)
+        }
+    }
+
+    var lower: LPPQuality? {
+        switch self {
+        case .superHD: return .high
+        case .high:    return .smooth
+        case .smooth:  return nil
+        }
+    }
+
+    var higher: LPPQuality? {
+        switch self {
+        case .superHD: return nil
+        case .high:    return .superHD
+        case .smooth:  return .high
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .superHD: return "超清"
+        case .high:    return "高清"
+        case .smooth:  return "流畅"
+        }
+    }
+}
+
 @objcMembers
 public class LPPEngine: NSObject {
 
@@ -25,8 +64,13 @@ public class LPPEngine: NSObject {
 
     private var connection: RTMPConnection?
     private var stream: RTMPStream?
-    private var hkView: HKView?
+    private var previewView: LPPPreviewView?
     private var previewContainer: UIView?
+
+    /// 自建采集（原始帧送给美颜管线）
+    private let capture = LPPCapture()
+    /// 美颜 + 预览渲染
+    private let pipeline = LPPBeautyPipeline()
     private var currentDevice: AVCaptureDevice?
     private var currentPosition: AVCaptureDevice.Position = .back
     private var pushURL: String = ""
@@ -39,6 +83,17 @@ public class LPPEngine: NSObject {
 
     private var focusLocked = false
     private var exposureTimer: Timer?
+
+    // MARK: 清晰度档位
+
+    /// 主播选的档位（目标）
+    @nonobjc private var desiredQuality: LPPQuality = .high
+    /// 当前实际在跑的档位（自动降档后会低于目标）
+    @nonobjc private var activeQuality: LPPQuality = .high
+    /// 是否允许网络差自动降档
+    private var autoQuality = true
+    private var lastQualityChange = Date.distantPast
+    private var qualityTimer: Timer?
 
     public private(set) var isPreviewing = false
     public private(set) var isPushing = false
@@ -67,14 +122,9 @@ public class LPPEngine: NSObject {
                 try self.attachCamera(position: self.currentPosition)
                 self.stream?.attachAudio(AVCaptureDevice.default(for: .audio))
                 applyVideoSettings()
-                self.stream?.captureSettings = [
-                    .fps: Double(self.fps),
-                    .sessionPreset: AVCaptureSession.Preset.hd1920x1080,
-                    .isVideoMirrored: false,
-                    .continuousAutofocus: false,   // 对焦由我们接管，避免和 SDK 抢设备锁
-                    .continuousExposure: false
-                ]
                 self.installPreviewView()
+                self.wireFrames()
+                self.capture.start()
                 self.isPreviewing = true
                 self.configureContinuousAutofocus()
                 self.startExposureGuard()
@@ -112,6 +162,7 @@ public class LPPEngine: NSObject {
                 connection.connect(parsed.connectURL)
                 stream.publish(parsed.streamName)
                 self.isPushing = true
+                if self.autoQuality { self.startQualityTimer() }
                 completion(["code": 0, "msg": "pushing"])
                 self.postState("connecting", 0, "")
             } catch {
@@ -124,6 +175,7 @@ public class LPPEngine: NSObject {
     public func stopPush() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.stopQualityTimer()
             self.stream?.close()
             self.connection?.close()
             self.isPushing = false
@@ -135,18 +187,114 @@ public class LPPEngine: NSObject {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.stopExposureGuard()
+            self.stopQualityTimer()
+            self.capture.onFrame = nil
+            self.capture.stop()
             self.stream?.close()
             self.connection?.close()
             self.stream = nil
             self.connection = nil
-            self.hkView?.removeFromSuperview()
-            self.hkView = nil
+            self.previewView?.removeFromSuperview()
+            self.previewView = nil
             self.previewContainer?.removeFromSuperview()
             self.previewContainer = nil
             self.isPushing = false
             self.isPreviewing = false
             self.focusLocked = false
         }
+    }
+
+    // MARK: - 清晰度控制
+
+    /// 切换清晰度档位。level: super / high / smooth；auto: 是否允许网络差时自动降档
+    public func setQuality(_ cfg: [String: Any], completion: @escaping ([String: Any]) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if let raw = cfg["level"] as? String, let level = LPPQuality(rawValue: raw) {
+                self.desiredQuality = level
+                self.lastQualityChange = Date()
+                self.applyQuality(level)
+            }
+            if let a = cfg["auto"] as? NSNumber {
+                self.autoQuality = a.boolValue
+            }
+            if self.autoQuality {
+                self.startQualityTimer()
+            } else {
+                self.qualityTimer?.invalidate()
+                self.qualityTimer = nil
+            }
+            completion([
+                "code": 0,
+                "level": self.activeQuality.rawValue,
+                "desired": self.desiredQuality.rawValue,
+                "auto": self.autoQuality,
+                "width": self.videoWidth,
+                "height": self.videoHeight,
+                "fps": self.fps,
+                "bitrate": self.bitrateKbps
+            ])
+        }
+    }
+
+    /// 套用某个档位的分辨率 / 帧率 / 码率，并同步重选采集格式
+    private func applyQuality(_ quality: LPPQuality) {
+        let spec = quality.spec
+        videoWidth = spec.width
+        videoHeight = spec.height
+        fps = spec.fps
+        bitrateKbps = spec.bitrate
+        activeQuality = quality
+        applyVideoSettings()
+        if let device = currentDevice {
+            do {
+                try device.lockForConfiguration()
+                applyBestFormat(device)
+                device.unlockForConfiguration()
+            } catch { }
+        }
+    }
+
+    /// 上行拥塞 → 降一档（15 秒冷却，避免抖动）
+    private func handleCongestion() {
+        guard autoQuality else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastQualityChange) > 15 else { return }
+        guard let lower = activeQuality.lower else { return }
+        lastQualityChange = now
+        applyQuality(lower)
+        NSLog("[LivePusherPro] 上行拥塞，自动降到 %@ %dkbps", lower.label, bitrateKbps)
+        postState("quality", 0, "\(lower.rawValue)|\(bitrateKbps)")
+    }
+
+    /// 稳定 60 秒后往回升一档，最多回到主播选的档位
+    private func maybeUpgrade() {
+        guard autoQuality else { return }
+        guard activeQuality != desiredQuality else { return }
+        guard Date().timeIntervalSince(lastQualityChange) > 60 else { return }
+        guard let higher = activeQuality.higher else { return }
+        // 不超过主播选的目标档
+        let allowed: Quality
+        if desiredQuality == .smooth { allowed = .smooth }
+        else if desiredQuality == .high { allowed = (higher == .superHD) ? .high : higher }
+        else { allowed = higher }
+        guard allowed != activeQuality else { return }
+        lastQualityChange = Date()
+        applyQuality(allowed)
+        NSLog("[LivePusherPro] 网络恢复，升到 %@ %dkbps", allowed.label, bitrateKbps)
+        postState("quality", 0, "\(allowed.rawValue)|\(bitrateKbps)")
+    }
+
+    private func startQualityTimer() {
+        qualityTimer?.invalidate()
+        qualityTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+            self?.maybeUpgrade()
+        }
+    }
+
+    private func stopQualityTimer() {
+        qualityTimer?.invalidate()
+        qualityTimer = nil
     }
 
     // MARK: - 相机控制
@@ -267,6 +415,14 @@ public class LPPEngine: NSObject {
         if let f = cfg["fps"] as? Int { fps = f }
         if let b = cfg["bitrate"] as? Int { bitrateKbps = b }
         applyVideoSettings()
+        // 分辨率/帧率变了，采集格式要跟着重选，否则又是"编 1080P、采 4K"的浪费
+        if let device = currentDevice {
+            do {
+                try device.lockForConfiguration()
+                applyBestFormat(device)
+                device.unlockForConfiguration()
+            } catch { }
+        }
         completion(["code": 0, "width": videoWidth, "height": videoHeight, "fps": fps, "bitrate": bitrateKbps])
     }
 
@@ -281,6 +437,13 @@ public class LPPEngine: NSObject {
             "camera": currentPosition == .front ? "front" : "back"
         ]
         if let device = currentDevice { d["zoom"] = Double(device.videoZoomFactor) }
+        d["beauty"] = pipeline.params.dictionary()
+        d["quality"] = [
+            "level": activeQuality.rawValue,
+            "desired": desiredQuality.rawValue,
+            "auto": autoQuality,
+            "bitrate": bitrateKbps
+        ]
         return d
     }
 
@@ -319,32 +482,48 @@ public class LPPEngine: NSObject {
         try device.lockForConfiguration()
         applyBestFormat(device)
         device.unlockForConfiguration()
-        stream?.attachCamera(device)
+        // 绑定到自建采集器（不用 HaishinKit 的 attachCamera，否则插不进美颜）
+        try capture.attach(device: device)
     }
 
-    /// 选 1080P 且帧率最高的采集格式，避免被默认压在 720P
+    /// 选采集格式：跟随目标输出尺寸，短边不超过目标（竖屏 1080x1920 就取短边 1080），
+    /// 并保证帧率够用。绝不主动爬到 4K —— 4K 逐帧美颜会烫手、掉帧。
     private func applyBestFormat(_ device: AVCaptureDevice) {
+        let targetShort = min(videoWidth, videoHeight)
         var best: AVCaptureDevice.Format?
-        var bestScore = 0
+        var bestScore = Int.max
+        var fallback: AVCaptureDevice.Format?
+        var fallbackScore = 0
+
         for f in device.formats {
             let dims = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
             let short = min(Int(dims.width), Int(dims.height))
-            let long = max(Int(dims.width), Int(dims.height))
-            guard short >= 1080 else { continue }       // 至少 1080P
             let maxFPS = f.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
-            let score = long * 1000 + Int(maxFPS)
-            if score > bestScore {
+
+            if short <= targetShort {
+                // 兜底：不超过目标的格式里取最大的
+                let score = short * 1000 + Int(maxFPS)
+                if score > fallbackScore {
+                    fallbackScore = score
+                    fallback = f
+                }
+            }
+            guard short == targetShort, short >= 720 else { continue }
+            guard maxFPS >= Double(fps) - 1 else { continue }
+            // 短边完全匹配时，帧率越贴近目标越好（不取 60/120 这种浪费算力的）
+            let score = Int(abs(maxFPS - Double(fps)) * 10)
+            if score < bestScore {
                 bestScore = score
                 best = f
             }
         }
-        if let f = best {
-            device.activeFormat = f
-            let maxFPS = f.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30
-            let want = min(Double(fps), maxFPS)
-            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(want))
-            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(want))
-        }
+
+        guard let chosen = best ?? fallback else { return }
+        device.activeFormat = chosen
+        let maxFPS = chosen.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30
+        let want = min(Double(fps), maxFPS)
+        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(want))
+        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(want))
     }
 
     private func configureContinuousAutofocus() {
@@ -396,16 +575,13 @@ public class LPPEngine: NSObject {
 
     /// 预览层铺在 webview 最底层，nvue 的 UI 自然盖在上面
     private func installPreviewView() {
-        guard let stream = stream else { return }
-        if hkView != nil { return }
+        if previewView != nil { return }
         let container = UIView(frame: UIScreen.main.bounds)
         container.backgroundColor = .black
         container.isUserInteractionEnabled = false
 
-        let view = HKView(frame: container.bounds)
-        view.videoGravity = .resizeAspectFill
+        let view = LPPPreviewView(frame: container.bounds, device: nil)
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.attachStream(stream)
         container.addSubview(view)
 
         if let root = UIApplication.shared.keyWindow?.rootViewController?.view {
@@ -414,8 +590,32 @@ public class LPPEngine: NSObject {
         } else {
             UIApplication.shared.keyWindow?.addSubview(container)
         }
-        hkView = view
+        previewView = view
         previewContainer = container
+    }
+
+    /// 采集回调：美颜 → 预览渲染 → 推流
+    private func wireFrames() {
+        capture.onFrame = { [weak self] pixelBuffer, pts in
+            guard let self = self else { return }
+            guard let result = self.pipeline.process(pixelBuffer) else { return }
+            self.previewView?.render(result.image)
+            if self.isPushing, let stream = self.stream {
+                stream.append(result.buffer, withPresentationTime: pts)
+            }
+        }
+    }
+
+    /// 美颜参数（0~1）。珠宝档建议 smooth 0.2~0.35、sharpen 0.4~0.6
+    public func setBeauty(_ cfg: [String: Any], completion: @escaping ([String: Any]) -> Void) {
+        if let v = cfg["enabled"] as? NSNumber { pipeline.params.enabled = v.boolValue }
+        if let v = cfg["smooth"] as? NSNumber { pipeline.params.smooth = min(max(v.floatValue, 0), 1) }
+        if let v = cfg["whiten"] as? NSNumber { pipeline.params.whiten = min(max(v.floatValue, 0), 1) }
+        if let v = cfg["rosy"] as? NSNumber { pipeline.params.rosy = min(max(v.floatValue, 0), 1) }
+        if let v = cfg["sharpen"] as? NSNumber { pipeline.params.sharpen = min(max(v.floatValue, 0), 1) }
+        var data = pipeline.params.dictionary()
+        data["code"] = 0
+        completion(data)
     }
 
     // MARK: - 工具
@@ -485,6 +685,7 @@ extension LPPEngine: RTMPStreamDelegate {
 
     public func rtmpStream(_ stream: RTMPStream, didPublishInsufficientBW connection: RTMPConnection) {
         postState("weak", -100, "上行带宽不足")
+        handleCongestion()
     }
 
     public func rtmpStreamDidClear(_ stream: RTMPStream) {

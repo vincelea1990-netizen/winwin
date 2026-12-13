@@ -133,6 +133,20 @@ UNI_EXPORT_METHOD(@selector(setVideoConfig:callback:))
     }];
 }
 
+UNI_EXPORT_METHOD(@selector(setBeauty:callback:))
+- (void)setBeauty:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback {
+    [[LPPEngine shared] setBeauty:(options ?: @{}) completion:^(NSDictionary<NSString *,id> *result) {
+        if (callback) callback(result, NO);
+    }];
+}
+
+UNI_EXPORT_METHOD(@selector(setQuality:callback:))
+- (void)setQuality:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback {
+    [[LPPEngine shared] setQuality:(options ?: @{}) completion:^(NSDictionary<NSString *,id> *result) {
+        if (callback) callback(result, NO);
+    }];
+}
+
 UNI_EXPORT_METHOD(@selector(getStatus:callback:))
 - (void)getStatus:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback {
     NSDictionary *status = [[LPPEngine shared] status];

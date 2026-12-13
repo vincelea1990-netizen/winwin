@@ -29,6 +29,8 @@
 
 // ---- 参数与状态 ----
 - (void)setVideoConfig:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
+- (void)setBeauty:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
+- (void)setQuality:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
 - (void)getStatus:(NSDictionary *)options callback:(UniModuleKeepAliveCallback)callback;
 
 @end

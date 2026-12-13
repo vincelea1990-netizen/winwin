@@ -16,6 +16,7 @@ targets:
     platform: iOS
     sources:
       - LivePusherProEngine.swift
+      - LivePusherProBeauty.swift
       - LivePusherProModule.h
       - LivePusherProModule.m
     settings:

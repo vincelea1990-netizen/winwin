@@ -7,7 +7,11 @@ on:
 
 jobs:
   build:
-    runs-on: macos-13
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
 
     steps:
@@ -15,10 +19,19 @@ jobs:
 
       - name: 选择 Xcode
         run: |
-          if [ -d /Applications/Xcode_15.4.app ]; then
-            sudo xcode-select -s /Applications/Xcode_15.4.app
-          fi
+          for p in /Applications/Xcode_16.2.app /Applications/Xcode_16.0.app /Applications/Xcode_15.4.app /Applications/Xcode_15.0.app; do
+            if [ -d "$p" ]; then sudo xcode-select -s "$p"; break; fi
+          done
           xcodebuild -version
+          sw_vers
+
+      - name: 检查 DCloud 头文件
+        run: |
+          if ! find ci-include -name DCUniModule.h | grep -q .; then
+            echo "::error::ci-include 目录里缺少 DCUniModule.h"
+            exit 1
+          fi
+          find ci-include -name DCUniModule.h
 
       - name: 安装 XcodeGen
         run: brew install xcodegen
@@ -39,7 +52,7 @@ jobs:
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            | tail -n 80
+            ENABLE_USER_SCRIPT_SANDBOXING=NO
 
       - name: 打包与自检
         run: |
@@ -51,21 +64,22 @@ jobs:
           cp -R "$OUT/LivePusherPro.framework" pkg/ios/
           if [ -d "$OUT/HaishinKit.framework" ]; then
             cp -R "$OUT/HaishinKit.framework" pkg/ios/
-            echo "HaishinKit 动态库，已一并打包"
+            echo "HaishinKit 为动态库，已一并打包"
           else
-            echo "HaishinKit 静态库，已链入主 framework"
+            echo "HaishinKit 为静态库，已链入主 framework"
           fi
           echo "== 架构 =="
           lipo -info pkg/ios/LivePusherPro.framework/LivePusherPro
           echo "== 动态依赖 =="
           otool -L pkg/ios/LivePusherPro.framework/LivePusherPro | head -20
           echo "== 模块类符号 =="
-          nm -gU pkg/ios/LivePusherPro.framework/LivePusherPro 2>/dev/null | grep -i "LivePusherProModule" || echo "(未找到符号)"
+          nm -gU pkg/ios/LivePusherPro.framework/LivePusherPro 2>/dev/null | grep -i "LivePusherProModule" \
+            || echo "(未找到 LivePusherProModule 符号，说明类被优化掉了，需要在 project.yml 加 -ObjC 或强制引用)"
           cd pkg && zip -qry livepusherpro-ios.zip ios && ls -lh livepusherpro-ios.zip
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: livepusherpro-ios
+          name: livepusherpro-ios-${{ matrix.os }}
           path: pkg/livepusherpro-ios.zip
           retention-days: 30

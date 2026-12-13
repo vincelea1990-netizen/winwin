@@ -2,8 +2,9 @@
 //  DCUniModule.h（CI 编译期替身，非 DCloud 原文件）
 //
 //  用途：让 GitHub Actions 上的 macOS 机器在没有完整 iOS SDK 的情况下也能编译本插件。
-//  依据：宏定义、属性名、方法签名照抄自 DCloud 官方 SDK 的 DCUniDefine.h / DCUniBasePlugin.h
-//  运行时：真实 DCUniModule 实现由宿主 App 里的 DCUniPlugin 框架提供，
+//  依据：本文件的宏定义、属性名、方法签名全部照抄自 DCloud 官方 SDK
+//        C:\hbuilderx\HBuilderX\SDK\SDK\inc\DCUni\DCUniDefine.h 与 DCUniBasePlugin.h
+//  运行时：真实的 DCUniModule 实现由宿主 App 里的 DCUniPlugin 框架提供，
 //          链接时用 -undefined dynamic_lookup，不在本 framework 内重复定义。
 //
 
