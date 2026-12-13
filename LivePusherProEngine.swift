@@ -69,8 +69,8 @@ public class LPPEngine: NSObject {
 
     /// 自建采集（原始帧送给美颜管线）
     private let capture = LPPCapture()
-    /// 美颜 + 预览渲染
-    private let pipeline = LPPBeautyPipeline()
+    /// 美颜 + 预览渲染（Swift-only 类型，标记 @nonobjc 避免 @objcMembers 推断报错）
+    @nonobjc private let pipeline = LPPBeautyPipeline()
     private var currentDevice: AVCaptureDevice?
     private var currentPosition: AVCaptureDevice.Position = .back
     private var pushURL: String = ""
@@ -83,6 +83,8 @@ public class LPPEngine: NSObject {
 
     private var focusLocked = false
     private var exposureTimer: Timer?
+    /// 推流用的图像格式描述（避免每帧重建）
+    private var videoFormatDescription: CMVideoFormatDescription?
 
     // MARK: 清晰度档位
 
@@ -176,9 +178,9 @@ public class LPPEngine: NSObject {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.stopQualityTimer()
+            self.isPushing = false     // 先落标记，避免主动关播被当成弱网降档
             self.stream?.close()
             self.connection?.close()
-            self.isPushing = false
             self.postState("disconnected", 0, "")
         }
     }
@@ -188,6 +190,7 @@ public class LPPEngine: NSObject {
             guard let self = self else { return }
             self.stopExposureGuard()
             self.stopQualityTimer()
+            self.isPushing = false
             self.capture.onFrame = nil
             self.capture.stop()
             self.stream?.close()
@@ -274,7 +277,7 @@ public class LPPEngine: NSObject {
         guard Date().timeIntervalSince(lastQualityChange) > 60 else { return }
         guard let higher = activeQuality.higher else { return }
         // 不超过主播选的目标档
-        let allowed: Quality
+        let allowed: LPPQuality
         if desiredQuality == .smooth { allowed = .smooth }
         else if desiredQuality == .high { allowed = (higher == .superHD) ? .high : higher }
         else { allowed = higher }
@@ -460,17 +463,20 @@ public class LPPEngine: NSObject {
 
     private func applyVideoSettings() {
         guard let stream = stream else { return }
-        stream.videoSettings = [
-            .width: videoWidth,
-            .height: videoHeight,
-            .bitrate: bitrateKbps,
-            .profileLevel: kVTProfileLevel_H264_Main_AutoLevel,
-            .maxKeyFrameIntervalDuration: 2   // GOP 2s，快直播建议值
-        ]
-        stream.audioSettings = [
-            .bitrate: 128,
-            .sampleRate: 44100
-        ]
+
+        // HaishinKit 1.9.x：设置项是结构体，码率单位是 bit/s
+        var video = VideoCodecSettings()
+        video.videoSize = CGSize(width: CGFloat(videoWidth), height: CGFloat(videoHeight))
+        video.bitRate = bitrateKbps * 1000
+        video.profileLevel = "H264MainAutoLevel"
+        video.maxKeyFrameIntervalDuration = 2   // GOP 2s，快直播建议值
+        video.allowFrameReordering = false      // 关 B 帧，避免腾讯云去 B 帧转码费
+        video.isHardwareEncoderEnabled = true
+        stream.videoSettings = video
+
+        var audio = AudioCodecSettings()
+        audio.bitRate = 128 * 1000
+        stream.audioSettings = audio
     }
 
     private func attachCamera(position: AVCaptureDevice.Position) throws {
@@ -600,10 +606,46 @@ public class LPPEngine: NSObject {
             guard let self = self else { return }
             guard let result = self.pipeline.process(pixelBuffer) else { return }
             self.previewView?.render(result.image)
-            if self.isPushing, let stream = self.stream {
-                stream.append(result.buffer, withPresentationTime: pts)
+            guard self.isPushing, let stream = self.stream else { return }
+            // 1.9.x 的 append 只收 CMSampleBuffer，这里把美颜后的 CVPixelBuffer 包一层
+            if let sample = self.makeSampleBuffer(result.buffer, pts: pts) {
+                stream.append(sample)
             }
         }
+    }
+
+    /// CVPixelBuffer → CMSampleBuffer（附带时间戳，编码器按此计算帧间隔）
+    private func makeSampleBuffer(_ pixelBuffer: CVPixelBuffer, pts: CMTime) -> CMSampleBuffer? {
+        var format = videoFormatDescription
+        if format == nil || !CMVideoFormatDescriptionMatchesImageBuffer(format!, imageBuffer: pixelBuffer) {
+            var created: CMVideoFormatDescription?
+            let status = CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescriptionOut: &created
+            )
+            guard status == noErr else { return nil }
+            format = created
+            videoFormatDescription = created
+        }
+        guard let fmt = format else { return nil }
+
+        let interval = Double(fps) > 0 ? 1.0 / Double(fps) : 1.0 / 30.0
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(seconds: interval, preferredTimescale: 600),
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+        var sample: CMSampleBuffer?
+        let status = CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescription: fmt,
+            sampleTiming: &timing,
+            sampleBufferOut: &sample
+        )
+        guard status == noErr else { return nil }
+        return sample
     }
 
     /// 美颜参数（0~1）。珠宝档建议 smooth 0.2~0.35、sharpen 0.4~0.6
@@ -642,7 +684,7 @@ public class LPPEngine: NSObject {
         let optical = device.virtualDeviceSwitchOverVideoZoomFactors
             .compactMap { $0 as? NSNumber }
             .first?.doubleValue ?? 1.0
-        let cap = max(device.videoZoomFactorUpscaleThreshold, 1.0)
+        let cap = max(device.activeFormat.videoZoomFactorUpscaleThreshold, 1.0)
         return (minZ, min(cap, 3.0), CGFloat(optical))
     }
 
@@ -679,16 +721,52 @@ public class LPPEngine: NSObject {
     }
 }
 
-// MARK: - RTMPStreamDelegate
+// MARK: - IOStreamDelegate（HaishinKit 1.9.x）
 
-extension LPPEngine: RTMPStreamDelegate {
+extension LPPEngine: IOStreamDelegate {
 
-    public func rtmpStream(_ stream: RTMPStream, didPublishInsufficientBW connection: RTMPConnection) {
-        postState("weak", -100, "上行带宽不足")
-        handleCongestion()
+    public func stream(_ stream: IOStream, track: UInt8, didInput buffer: AVAudioBuffer, when: AVAudioTime) {
+        // 音频由 HaishinKit 自己编码，这里不用接管
     }
 
-    public func rtmpStreamDidClear(_ stream: RTMPStream) {
-        postState("disconnected", 0, "")
+    public func stream(_ stream: IOStream, track: UInt8, didInput buffer: CMSampleBuffer) {
+        // 视频帧我们自己 append，不用回调
+    }
+
+    public func stream(_ stream: IOStream, videoErrorOccurred error: IOVideoUnitError) {
+        postState("error", -2, "视频编码错误：\(error)")
+    }
+
+    public func stream(_ stream: IOStream, audioErrorOccurred error: IOAudioUnitError) {
+        postState("error", -3, "音频错误：\(error)")
+    }
+
+    public func stream(_ stream: IOStream, willChangeReadyState state: IOStream.ReadyState) {
+    }
+
+    public func stream(_ stream: IOStream, didChangeReadyState state: IOStream.ReadyState) {
+        switch state {
+        case .publishing:
+            postState("publishing", 0, "")
+        case .closed:
+            // 弱网最常见的结果就是 RTMP 被断掉：这里降一档再重连，避免一直用高码率硬顶
+            if isPushing {
+                postState("disconnected", 0, "")
+                handleCongestion()
+            }
+        case .publish:
+            postState("connecting", 0, "")
+        default:
+            break
+        }
+    }
+
+    public func stream(_ stream: IOStream, sessionWasInterrupted session: AVCaptureSession,
+                       reason: AVCaptureSession.InterruptionReason?) {
+        postState("interrupted", -4, "采集被打断")
+    }
+
+    public func stream(_ stream: IOStream, sessionInterruptionEnded session: AVCaptureSession) {
+        postState("interruptionEnded", 0, "")
     }
 }

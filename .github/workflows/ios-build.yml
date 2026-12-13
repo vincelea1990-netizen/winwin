@@ -7,11 +7,7 @@ on:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15-intel, macos-15]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
     timeout-minutes: 40
 
     steps:
@@ -34,7 +30,21 @@ jobs:
           find ci-include -name DCUniModule.h
 
       - name: 安装 XcodeGen
-        run: brew install xcodegen
+        run: |
+          set -e
+          if command -v xcodegen >/dev/null 2>&1; then
+            echo "已预装 xcodegen"; xcodegen --version; exit 0
+          fi
+          if brew install xcodegen; then
+            xcodegen --version
+            exit 0
+          fi
+          echo "brew 安装失败，改用官方二进制"
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.43.0/xcodegen.zip
+          unzip -q -o /tmp/xcodegen.zip -d /tmp/xg
+          BIN=$(find /tmp/xg -name xcodegen -type f -perm +111 | head -1)
+          echo "$(dirname "$BIN")" >> "$GITHUB_PATH"
+          "$BIN" --version
 
       - name: 生成 Xcode 工程
         run: xcodegen generate
@@ -49,6 +59,7 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
@@ -80,6 +91,6 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: livepusherpro-ios-${{ matrix.os }}
+          name: livepusherpro-ios
           path: pkg/livepusherpro-ios.zip
           retention-days: 30
