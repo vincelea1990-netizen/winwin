@@ -15,7 +15,9 @@ targets:
     type: framework
     platform: iOS
     sources:
-      - path: source
+      - LivePusherProEngine.swift
+      - LivePusherProModule.h
+      - LivePusherProModule.m
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: cc.livehub.livepusherpro
