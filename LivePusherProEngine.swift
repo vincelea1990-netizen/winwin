@@ -84,7 +84,7 @@ public class LPPEngine: NSObject {
     private var focusLocked = false
     private var exposureTimer: Timer?
     /// 推流用的图像格式描述（避免每帧重建）
-    private var videoFormatDescription: CMVideoFormatDescription?
+    @nonobjc private var videoFormatDescription: CMVideoFormatDescription?
 
     // MARK: 清晰度档位
 
@@ -615,7 +615,7 @@ public class LPPEngine: NSObject {
     }
 
     /// CVPixelBuffer → CMSampleBuffer（附带时间戳，编码器按此计算帧间隔）
-    private func makeSampleBuffer(_ pixelBuffer: CVPixelBuffer, pts: CMTime) -> CMSampleBuffer? {
+    @nonobjc private func makeSampleBuffer(_ pixelBuffer: CVPixelBuffer, pts: CMTime) -> CMSampleBuffer? {
         var format = videoFormatDescription
         if format == nil || !CMVideoFormatDescriptionMatchesImageBuffer(format!, imageBuffer: pixelBuffer) {
             var created: CMVideoFormatDescription?
@@ -725,26 +725,26 @@ public class LPPEngine: NSObject {
 
 extension LPPEngine: IOStreamDelegate {
 
-    public func stream(_ stream: IOStream, track: UInt8, didInput buffer: AVAudioBuffer, when: AVAudioTime) {
+    @nonobjc public func stream(_ stream: IOStream, track: UInt8, didInput buffer: AVAudioBuffer, when: AVAudioTime) {
         // 音频由 HaishinKit 自己编码，这里不用接管
     }
 
-    public func stream(_ stream: IOStream, track: UInt8, didInput buffer: CMSampleBuffer) {
+    @nonobjc public func stream(_ stream: IOStream, track: UInt8, didInput buffer: CMSampleBuffer) {
         // 视频帧我们自己 append，不用回调
     }
 
-    public func stream(_ stream: IOStream, videoErrorOccurred error: IOVideoUnitError) {
+    @nonobjc public func stream(_ stream: IOStream, videoErrorOccurred error: IOVideoUnitError) {
         postState("error", -2, "视频编码错误：\(error)")
     }
 
-    public func stream(_ stream: IOStream, audioErrorOccurred error: IOAudioUnitError) {
+    @nonobjc public func stream(_ stream: IOStream, audioErrorOccurred error: IOAudioUnitError) {
         postState("error", -3, "音频错误：\(error)")
     }
 
-    public func stream(_ stream: IOStream, willChangeReadyState state: IOStream.ReadyState) {
+    @nonobjc public func stream(_ stream: IOStream, willChangeReadyState state: IOStream.ReadyState) {
     }
 
-    public func stream(_ stream: IOStream, didChangeReadyState state: IOStream.ReadyState) {
+    @nonobjc public func stream(_ stream: IOStream, didChangeReadyState state: IOStream.ReadyState) {
         switch state {
         case .publishing:
             postState("publishing", 0, "")
@@ -761,12 +761,12 @@ extension LPPEngine: IOStreamDelegate {
         }
     }
 
-    public func stream(_ stream: IOStream, sessionWasInterrupted session: AVCaptureSession,
+    @nonobjc public func stream(_ stream: IOStream, sessionWasInterrupted session: AVCaptureSession,
                        reason: AVCaptureSession.InterruptionReason?) {
         postState("interrupted", -4, "采集被打断")
     }
 
-    public func stream(_ stream: IOStream, sessionInterruptionEnded session: AVCaptureSession) {
+    @nonobjc public func stream(_ stream: IOStream, sessionInterruptionEnded session: AVCaptureSession) {
         postState("interruptionEnded", 0, "")
     }
 }
