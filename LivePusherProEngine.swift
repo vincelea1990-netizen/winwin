@@ -125,7 +125,7 @@ public class LPPEngine: NSObject {
                 try self.attachCamera(position: self.currentPosition)
                 self.stream?.attachAudio(AVCaptureDevice.default(for: .audio))
                 applyVideoSettings()
-                self.installPreviewView()
+                self.installPreviewView(rect: LPPEngine.rectFromOptions(options))
                 self.wireFrames()
                 self.capture.start()
                 self.isPreviewing = true
@@ -580,15 +580,21 @@ public class LPPEngine: NSObject {
         } catch { }
     }
 
-    /// 预览层铺在 webview 最底层，nvue 的 UI 自然盖在上面
-    private func installPreviewView() {
+    /// 预览层铺在 webview 最底层，nvue 的 UI 自然盖在上面；
+/// rect 由 JS 用 boundingClientRect 量出来传进来，保证画面正好落在 nvue 那块占位区域
+    private func installPreviewView(rect: (frame: CGRect?, radius: CGFloat)) {
         if previewView != nil { return }
         let container = UIView(frame: UIScreen.main.bounds)
         container.backgroundColor = .black
         container.isUserInteractionEnabled = false
 
-        let view = LPPPreviewView(frame: container.bounds, device: nil)
+        let target = rect.frame ?? container.bounds
+        let view = LPPPreviewView(frame: target, device: nil)
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        if rect.radius > 0 {
+            view.layer.cornerRadius = rect.radius
+            view.layer.masksToBounds = true
+        }
         container.addSubview(view)
 
         if let root = UIApplication.shared.keyWindow?.rootViewController?.view {
@@ -662,6 +668,18 @@ public class LPPEngine: NSObject {
     }
 
     // MARK: - 工具
+
+    /// 解析 JS 传来的预览区域（px，等同 iOS 的 point）
+    @nonobjc static func rectFromOptions(_ options: [String: Any]) -> (frame: CGRect?, radius: CGFloat) {
+        guard let r = options["rect"] as? [String: Any] else { return (nil, 0) }
+        let x = (r["x"] as? NSNumber)?.doubleValue ?? 0
+        let y = (r["y"] as? NSNumber)?.doubleValue ?? 0
+        let w = (r["w"] as? NSNumber)?.doubleValue ?? 0
+        let h = (r["h"] as? NSNumber)?.doubleValue ?? 0
+        let radius = (r["radius"] as? NSNumber)?.doubleValue ?? 0
+        guard w > 1, h > 1 else { return (nil, 0) }
+        return (CGRect(x: x, y: y, width: w, height: h), CGFloat(radius))
+    }
 
     static func pickDevice(position: AVCaptureDevice.Position) -> AVCaptureDevice? {
         let types: [AVCaptureDevice.DeviceType] = [
