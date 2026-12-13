@@ -1,0 +1,71 @@
+name: ios-framework
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 选择 Xcode
+        run: |
+          if [ -d /Applications/Xcode_15.4.app ]; then
+            sudo xcode-select -s /Applications/Xcode_15.4.app
+          fi
+          xcodebuild -version
+
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+
+      - name: 生成 Xcode 工程
+        run: xcodegen generate
+
+      - name: 编译 framework
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project LivePusherPro.xcodeproj \
+            -scheme LivePusherPro \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            | tail -n 80
+
+      - name: 打包与自检
+        run: |
+          set -e
+          OUT=build/Build/Products/Release-iphoneos
+          echo "== 产物目录 =="
+          ls -la "$OUT"
+          mkdir -p pkg/ios
+          cp -R "$OUT/LivePusherPro.framework" pkg/ios/
+          if [ -d "$OUT/HaishinKit.framework" ]; then
+            cp -R "$OUT/HaishinKit.framework" pkg/ios/
+            echo "HaishinKit 动态库，已一并打包"
+          else
+            echo "HaishinKit 静态库，已链入主 framework"
+          fi
+          echo "== 架构 =="
+          lipo -info pkg/ios/LivePusherPro.framework/LivePusherPro
+          echo "== 动态依赖 =="
+          otool -L pkg/ios/LivePusherPro.framework/LivePusherPro | head -20
+          echo "== 模块类符号 =="
+          nm -gU pkg/ios/LivePusherPro.framework/LivePusherPro 2>/dev/null | grep -i "LivePusherProModule" || echo "(未找到符号)"
+          cd pkg && zip -qry livepusherpro-ios.zip ios && ls -lh livepusherpro-ios.zip
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: livepusherpro-ios
+          path: pkg/livepusherpro-ios.zip
+          retention-days: 30
