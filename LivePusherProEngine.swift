@@ -149,7 +149,7 @@ public class LPPEngine: NSObject {
                 return
             }
             guard let parsed = LPPEngine.parseRTMP(url) else {
-                completion(["code": -1, "msg": "推流地址格式不对，需要 rtmp://"))
+                completion(["code": -1, "msg": "推流地址格式不对，需要 rtmp://"])
                 return
             }
             do {
