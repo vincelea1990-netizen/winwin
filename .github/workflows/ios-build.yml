@@ -8,18 +8,28 @@ on:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 75
 
     steps:
       - uses: actions/checkout@v4
 
       - name: 选择 Xcode
         run: |
-          for p in /Applications/Xcode_16.2.app /Applications/Xcode_16.0.app /Applications/Xcode_15.4.app /Applications/Xcode_15.0.app; do
-            if [ -d "$p" ]; then sudo xcode-select -s "$p"; break; fi
+          set -e
+          hasIOS() { xcodebuild -showsdks 2>/dev/null | grep -q iphoneos; }
+          for p in /Applications/Xcode.app /Applications/Xcode_16.2.app /Applications/Xcode_16.0.app /Applications/Xcode_15.4.app /Applications/Xcode_15.0.app; do
+            [ -d "$p" ] || continue
+            sudo xcode-select -s "$p"
+            if hasIOS; then echo "使用 $p"; break; fi
+            echo "$p 里没有 iOS SDK，继续找"
           done
+          if ! hasIOS; then
+            echo "所有 Xcode 都没有 iOS SDK，尝试下载 iOS 平台（较慢）"
+            sudo xcodebuild -downloadPlatform iOS || true
+          fi
           xcodebuild -version
-          sw_vers
+          xcodebuild -showsdks
+          hasIOS || { echo "::error::找不到可用的 iOS SDK"; exit 1; }
 
       - name: 检查 DCloud 头文件
         run: |
