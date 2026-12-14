@@ -102,10 +102,14 @@ final class LPPBeautyPipeline {
                 .applyingGaussianBlur(sigma: sigma)
                 .cropped(to: extent)
             let weight = CGFloat(min(max(params.smooth, 0), 1))
+            // 关键修复（白屏根因）：composited(over:) 按「预乘 alpha」合成。
+            // 旧写法只把 alpha 改成 weight、RGB 仍是原值，等价于 模糊图 + 原图×(1-weight)，
+            // 亮度被叠加，亮部直接冲过 1.0 被裁成纯白（整片发白）。
+            // 正确做法：RGB 与 alpha 一起预乘 weight，结果才是 模糊图×w + 原图×(1-w)。
             let layered = blurred.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: 1, y: 0, z: 0, w: 0),
-                "inputGVector": CIVector(x: 0, y: 1, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: 1, w: 0),
+                "inputRVector": CIVector(x: weight, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: weight, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: weight, w: 0),
                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: weight)
             ])
             image = layered.composited(over: image)

@@ -67,6 +67,10 @@ public class LPPEngine: NSObject {
     private var stream: RTMPStream?
     private var previewView: LPPPreviewView?
     private var previewContainer: UIView?
+    /// Page native host view carrying the preview layer (for periodic white-bg clearing)
+    private var previewHost: UIView?
+    /// Periodically clears nvue dynamically-rendered white backgrounds so they do not cover the camera layer
+    private var clearBgTimer: Timer?
 
     /// 自建采集（原始帧送给美颜管线）
     private let capture = LPPCapture()
@@ -254,6 +258,8 @@ public class LPPEngine: NSObject {
             self.previewView = nil
             self.previewContainer?.removeFromSuperview()
             self.previewContainer = nil
+            self.stopClearBgTimer()
+            self.previewHost = nil
             self.isPushing = false
             self.isPreviewing = false
             self.focusLocked = false
@@ -658,8 +664,8 @@ public class LPPEngine: NSObject {
         container.backgroundColor = .black
         container.isUserInteractionEnabled = false
 
-        let target = rect.frame ?? container.bounds
-        let view = LPPPreviewView(frame: target, device: nil)
+        let requestedFrame = rect.frame
+        let view = LPPPreviewView(frame: requestedFrame ?? container.bounds, device: nil)
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         if rect.radius > 0 {
             view.layer.cornerRadius = rect.radius
@@ -678,6 +684,16 @@ public class LPPEngine: NSObject {
                 NSLog("[LivePusherPro] 预览层挂到 window 顶层")
             } else if let host = LPPEngine.findPageHostView(win) {
                 container.frame = host.bounds
+                // JS boundingClientRect 坐标相对当前页面窗口；预览容器却挂在原生 host 上。
+                // 直接把页面坐标赋给 host 子视图，在 host 有安全区/导航栏偏移时会错位，
+                // 表现为预览有采集帧但用户看到白底。先从 window 坐标转换到 host 坐标。
+                if let pageFrame = requestedFrame {
+                    let frameInHost = host.convert(pageFrame, from: win)
+                    view.frame = frameInHost
+                    NSLog("[LivePusherPro] 预览坐标 window=%@ host=%@ converted=%@",
+                          NSStringFromCGRect(pageFrame), NSStringFromCGRect(host.bounds),
+                          NSStringFromCGRect(frameInHost))
+                }
                 host.insertSubview(container, at: 0)
                 // 页面容器若是白色不透明底，会把下面的相机整块盖住 → 沿途全部清成透明
                 var node: UIView? = host
@@ -692,8 +708,10 @@ public class LPPEngine: NSObject {
                 // 这里把挂载点下面所有“白色不透明”的视图递归清成透明，画面才露得出来。
                 var cleared: [String] = []
                 LPPEngine.clearWhiteBackgrounds(host, skip: container, depth: 0, out: &cleared)
-                NSLog("[LivePusherPro] 预览层挂到 %@ 清白底 %d 个 %@",
-                      NSStringFromClass(type(of: host)), cleared.count, cleared.prefix(5).joined(separator: ","))
+                self.previewHost = host
+                self.startClearBgTimer()
+                NSLog("[LivePusherPro] 预览层挂到 %@ frame=%@ 清白底 %d 个 %@",
+                      NSStringFromClass(type(of: host)), NSStringFromCGRect(view.frame), cleared.count, cleared.prefix(5).joined(separator: ","))
                 self.postState("preview", 0,
                                "host=" + NSStringFromClass(type(of: host)) + " cleared=" + String(cleared.count)
                                + " " + cleared.prefix(4).joined(separator: ","))
@@ -713,6 +731,35 @@ public class LPPEngine: NSObject {
 
     /// 找到承载当前页面的原生视图：优先 uni-app 的 UniNView / 页面根视图，退回最上层 VC 的 view。
     /// 相机层必须垫在页面背景之上、nvue 内容之下，否则要么白屏、要么按钮被挡。
+    /// nvue renders white background views asynchronously and dynamically, covering the camera layer below.
+    /// Periodically clear white backgrounds under the host view and keep the preview container at the bottom.
+    /// High frequency for the first 3s (covers nvue render window), then lower frequency; released in stopAll.
+    private func startClearBgTimer() {
+        stopClearBgTimer()
+        clearBgTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.tickClearBg()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self = self else { return }
+            self.stopClearBgTimer()
+            self.clearBgTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                self?.tickClearBg()
+            }
+        }
+    }
+
+    private func tickClearBg() {
+        guard let host = previewHost, let container = previewContainer else { return }
+        host.insertSubview(container, at: 0)
+        var cleared: [String] = []
+        LPPEngine.clearWhiteBackgrounds(host, skip: container, depth: 0, out: &cleared)
+    }
+
+    private func stopClearBgTimer() {
+        clearBgTimer?.invalidate()
+        clearBgTimer = nil
+    }
+
     @nonobjc static func findPageHostView(_ window: UIWindow) -> UIView? {
         var candidates: [UIView] = []
         func walk(_ v: UIView, _ depth: Int) {
