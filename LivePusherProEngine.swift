@@ -87,6 +87,23 @@ public class LPPEngine: NSObject {
     /// 推流用的图像格式描述（避免每帧重建）
     @nonobjc private var videoFormatDescription: CMVideoFormatDescription?
 
+    // MARK: - 自检计数（白屏定位用）
+    /// 采集回调到达帧数
+    private var captureFrames = 0
+    /// 美颜/像素处理后帧数
+    private var processFrames = 0
+    /// 成功送进编码器的帧数
+    private var appendFrames = 0
+    /// 像素处理失败次数
+    private var processFail = 0
+    /// CMSampleBuffer 组装失败次数
+    private var sampleFail = 0
+    /// 首帧尺寸 / 像素格式
+    private var firstFrameInfo = ""
+    /// 最近一次 CoreMedia 返回码
+    private var lastCMStatus: Int32 = 0
+    private var lastSBStatus: Int32 = 0
+
     // MARK: 清晰度档位
 
     /// 主播选的档位（目标）
@@ -125,12 +142,27 @@ public class LPPEngine: NSObject {
                 try self.attachCamera(position: self.currentPosition)
                 self.stream?.attachAudio(AVCaptureDevice.default(for: .audio))
                 applyVideoSettings()
-                self.installPreviewView(rect: LPPEngine.rectFromOptions(options))
+                let onTop = (options["onTop"] as? NSNumber)?.boolValue ?? false
+                self.installPreviewView(rect: LPPEngine.rectFromOptions(options), onTop: onTop)
                 self.wireFrames()
                 self.capture.start()
                 self.isPreviewing = true
                 self.configureContinuousAutofocus()
                 self.startExposureGuard()
+                // 2.5 秒后回采一次采集器状态，直接把「跑没跑/输出口在不在/格式多大」抛给 JS
+                self.capture.snapshot { [weak self] info in
+                    guard let self = self else { return }
+                    NSLog("[LivePusherPro] 采集器状态 %@", info)
+                    self.postState("camera", 0, info)
+                }
+                // 3 秒还没有一帧视频，直接报出来（这次不再静默失败）
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                    guard let self = self, self.isPreviewing, self.captureFrames == 0 else { return }
+                    self.capture.snapshot { info in
+                        NSLog("[LivePusherPro] 3 秒无视频帧 %@", info)
+                        self.postState("frames", -9, "3秒无视频帧 " + info)
+                    }
+                }
                 completion(["code": 0, "msg": "preview ready"])
                 self.postState("previewing", 0, "")
             } catch {
@@ -205,6 +237,13 @@ public class LPPEngine: NSObject {
             self.isPushing = false
             self.isPreviewing = false
             self.focusLocked = false
+            self.captureFrames = 0
+            self.processFrames = 0
+            self.appendFrames = 0
+            self.processFail = 0
+            self.sampleFail = 0
+            self.firstFrameInfo = ""
+            self.videoFormatDescription = nil
         }
     }
 
@@ -448,6 +487,16 @@ public class LPPEngine: NSObject {
             "auto": autoQuality,
             "bitrate": bitrateKbps
         ]
+        d["diag"] = [
+            "capture": captureFrames,
+            "process": processFrames,
+            "push": appendFrames,
+            "processFail": processFail,
+            "sampleFail": sampleFail,
+            "cm": Int(lastCMStatus),
+            "sb": Int(lastSBStatus),
+            "first": firstFrameInfo
+        ]
         return d
     }
 
@@ -580,9 +629,10 @@ public class LPPEngine: NSObject {
         } catch { }
     }
 
-    /// 预览层铺在 webview 最底层，nvue 的 UI 自然盖在上面；
-/// rect 由 JS 用 boundingClientRect 量出来传进来，保证画面正好落在 nvue 那块占位区域
-    private func installPreviewView(rect: (frame: CGRect?, radius: CGFloat)) {
+    /// 预览层铺在页面原生视图的最底层：相机先画，nvue 的按钮/文字再盖在上面；
+    /// rect 由 JS 用 boundingClientRect 量出来传进来，保证画面正好落在 nvue 那块占位区域。
+    /// onTop=true 时直接挂到 window 最上层（纯排查用，UI 会被盖住）。
+    private func installPreviewView(rect: (frame: CGRect?, radius: CGFloat), onTop: Bool) {
         if previewView != nil { return }
         let container = UIView(frame: UIScreen.main.bounds)
         container.backgroundColor = .black
@@ -597,27 +647,110 @@ public class LPPEngine: NSObject {
         }
         container.addSubview(view)
 
-        if let root = UIApplication.shared.keyWindow?.rootViewController?.view {
-            container.frame = root.bounds
-            let __idx = max(0, root.subviews.count - 1)
-            root.insertSubview(container, at: __idx)
-        } else {
-            UIApplication.shared.keyWindow?.addSubview(container)
+        let window = UIApplication.shared.keyWindow
+            ?? UIApplication.shared.windows.first(where: { $0.isKeyWindow })
+            ?? UIApplication.shared.windows.first
+
+        if let win = window {
+            if onTop {
+                container.frame = win.bounds
+                win.addSubview(container)
+                NSLog("[LivePusherPro] 预览层挂到 window 顶层")
+            } else if let host = LPPEngine.findPageHostView(win) {
+                container.frame = host.bounds
+                host.insertSubview(container, at: 0)
+                // 页面容器若是白色不透明底，会把下面的相机整块盖住 → 沿途全部清成透明
+                var node: UIView? = host
+                var depth = 0
+                while let v = node, depth < 8 {
+                    v.backgroundColor = .clear
+                    v.isOpaque = false
+                    node = v.superview
+                    depth += 1
+                }
+                NSLog("[LivePusherPro] 预览层挂到 %@", NSStringFromClass(type(of: host)))
+            } else if let root = win.rootViewController?.view {
+                container.frame = root.bounds
+                root.insertSubview(container, at: 0)
+                NSLog("[LivePusherPro] 预览层退化为 rootViewController 底层")
+            } else {
+                win.addSubview(container)
+            }
         }
+
         previewView = view
         previewContainer = container
+    }
+
+    /// 找到承载当前页面的原生视图：优先 uni-app 的 UniNView / 页面根视图，退回最上层 VC 的 view。
+    /// 相机层必须垫在页面背景之上、nvue 内容之下，否则要么白屏、要么按钮被挡。
+    @nonobjc static func findPageHostView(_ window: UIWindow) -> UIView? {
+        var candidates: [UIView] = []
+        func walk(_ v: UIView, _ depth: Int) {
+            if depth > 8 { return }
+            let cls = NSStringFromClass(type(of: v))
+            let big = v.bounds.width >= window.bounds.width - 1 && v.bounds.height >= window.bounds.height - 1
+            if big && (cls.contains("Uni") || cls.contains("NVue") || cls.contains("NVUE") || cls.contains("Page")) {
+                candidates.append(v)
+            }
+            for sub in v.subviews { walk(sub, depth + 1) }
+        }
+        if let root = window.rootViewController?.view { walk(root, 0) }
+        // 取层级最深（最贴近页面内容）的那个
+        return candidates.last ?? LPPEngine.deepestVisibleView(window.rootViewController)
+    }
+
+    @nonobjc static func deepestVisibleView(_ vc: UIViewController?) -> UIView? {
+        guard let vc = vc else { return nil }
+        if let presented = vc.presentedViewController, !presented.isBeingDismissed {
+            return deepestVisibleView(presented) ?? presented.view
+        }
+        var child: UIViewController? = vc.children.last
+        if let nav = vc as? UINavigationController, let top = nav.topViewController {
+            child = top
+        }
+        if let tab = vc as? UITabBarController, let sel = tab.selectedViewController {
+            child = sel
+        }
+        if let child = child, child.viewIfLoaded != nil {
+            return deepestVisibleView(child) ?? child.view
+        }
+        return vc.viewIfLoaded
     }
 
     /// 采集回调：美颜 → 预览渲染 → 推流
     private func wireFrames() {
         capture.onFrame = { [weak self] pixelBuffer, pts in
             guard let self = self else { return }
-            guard let result = self.pipeline.process(pixelBuffer) else { return }
-            self.previewView?.render(result.image)
+            self.captureFrames += 1
+            if self.captureFrames == 1 {
+                let w = CVPixelBufferGetWidth(pixelBuffer)
+                let h = CVPixelBufferGetHeight(pixelBuffer)
+                let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
+                self.firstFrameInfo = "\(w)x\(h) fmt=\(fmt)"
+                NSLog("[LivePusherPro] 首帧到达 %@", self.firstFrameInfo)
+                self.postState("firstframe", 0, self.firstFrameInfo)
+            }
+            guard let result = self.pipeline.process(pixelBuffer) else {
+                self.processFail += 1
+                return
+            }
+            self.processFrames += 1
+            self.previewView?.push(result.image)
+
+            if self.captureFrames % 30 == 0 {
+                let info = "cap=\(self.captureFrames) proc=\(self.processFrames) push=\(self.appendFrames) pFail=\(self.processFail) sFail=\(self.sampleFail) cm=\(self.lastCMStatus) sb=\(self.lastSBStatus) \(self.firstFrameInfo)"
+                NSLog("[LivePusherPro] 帧自检 %@", info)
+                self.postState("frames", 0, info)
+            }
+
             guard self.isPushing, let stream = self.stream else { return }
             // 1.9.x 的 append 只收 CMSampleBuffer，这里把美颜后的 CVPixelBuffer 包一层
             if let sample = self.makeSampleBuffer(result.buffer, pts: pts) {
                 stream.append(sample)
+                self.appendFrames += 1
+            } else {
+                self.sampleFail += 1
             }
         }
     }
@@ -632,7 +765,11 @@ public class LPPEngine: NSObject {
                 imageBuffer: pixelBuffer,
                 formatDescriptionOut: &created
             )
-            guard status == noErr else { return nil }
+            self.lastCMStatus = status
+            guard status == noErr else {
+                NSLog("[LivePusherPro] 格式描述创建失败 status=%d", status)
+                return nil
+            }
             format = created
             videoFormatDescription = created
         }
@@ -652,7 +789,11 @@ public class LPPEngine: NSObject {
             sampleTiming: &timing,
             sampleBufferOut: &sample
         )
-        guard status == noErr else { return nil }
+        self.lastSBStatus = status
+        guard status == noErr else {
+            NSLog("[LivePusherPro] CMSampleBuffer 组装失败 status=%d", status)
+            return nil
+        }
         return sample
     }
 

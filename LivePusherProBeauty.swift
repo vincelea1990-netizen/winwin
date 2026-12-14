@@ -169,6 +169,8 @@ final class LPPPreviewView: MTKView {
     private var commandQueue: MTLCommandQueue?
     private let renderContext: CIContext
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
+    private let imageLock = NSLock()
+    private var pendingImage: CIImage?
 
     override init(frame: CGRect, device: MTLDevice?) {
         let mtl = device ?? MTLCreateSystemDefaultDevice()
@@ -181,7 +183,11 @@ final class LPPPreviewView: MTKView {
         commandQueue = mtl?.makeCommandQueue()
         colorPixelFormat = .bgra8Unorm
         framebufferOnly = false
-        isPaused = true
+        // 关键：早期版本用 isPaused=true + 手动取 currentDrawable 绘制，
+        // 在这种情况下 MTKView 往往拿不到 drawable，画面永远不出来（白屏/黑屏）。
+        // 改成自己驱动绘制循环，每帧只把最新一张图贴上去。
+        isPaused = false
+        preferredFramesPerSecond = 30
         enableSetNeedsDisplay = false
         autoResizeDrawable = true
         isUserInteractionEnabled = false
@@ -192,24 +198,39 @@ final class LPPPreviewView: MTKView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    /// 把处理后的画面画到 drawable 上（aspectFill，不裁切画面主体）
+    /// 采集中枢只负责把最新一帧放进来，真正的绘制交给 MTKView 的绘制循环，避免跨线程抢 drawable
+    func push(_ image: CIImage) {
+        imageLock.lock()
+        pendingImage = image
+        imageLock.unlock()
+    }
+
+    /// 兼容旧调用
     func render(_ image: CIImage) {
+        push(image)
+    }
+
+    override func draw(_ rect: CGRect) {
         guard let drawable = currentDrawable,
               let passDescriptor = currentRenderPassDescriptor,
               let queue = commandQueue,
               let commandBuffer = queue.makeCommandBuffer() else { return }
 
-        let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
-        let filled = image.aspectFill(size: size)
-        let bounds = CGRect(origin: .zero, size: size)
+        imageLock.lock()
+        let image = pendingImage
+        imageLock.unlock()
 
+        let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
         passDescriptor.colorAttachments[0].loadAction = .clear
         passDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) {
             encoder.endEncoding()
         }
-        renderContext.render(filled, to: drawable.texture, commandBuffer: commandBuffer,
-                             bounds: bounds, colorSpace: colorSpace)
+        if let image = image, size.width > 1, size.height > 1 {
+            let filled = image.aspectFill(size: size)
+            renderContext.render(filled, to: drawable.texture, commandBuffer: commandBuffer,
+                                 bounds: CGRect(origin: .zero, size: size), colorSpace: colorSpace)
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
@@ -247,6 +268,9 @@ final class LPPCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
+        // 采集格式完全由设备 activeFormat 决定，不让 session 再按预设裁剪
+        session.sessionPreset = .inputPriority
+
         if let old = videoInput {
             session.removeInput(old)
             videoInput = nil
@@ -267,13 +291,13 @@ final class LPPCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
             ]
             output.setSampleBufferDelegate(self, queue: captureQueue)
-            if session.canAddOutput(output) {
-                session.addOutput(output)
+            guard session.canAddOutput(output) else {
+                throw NSError(domain: "LPP", code: -4,
+                              userInfo: [NSLocalizedDescriptionKey: "采集器无法挂载视频输出口"])
             }
+            session.addOutput(output)
             videoOutput = output
         }
-
-        session.sessionPreset = .inputPriority
 
         if let connection = videoOutput?.connection(with: .video) {
             if #available(iOS 17.0, *) {
@@ -285,6 +309,7 @@ final class LPPCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             }
             connection.isVideoMirrored = false
         }
+        NSLog("[LivePusherPro] 采集器绑定完成 \(session.inputs.count)入 \(session.outputs.count)出 conn=\(videoOutput?.connection(with: .video) != nil) ")
     }
 
     func start() {
@@ -302,6 +327,24 @@ final class LPPCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             if self.session.isRunning {
                 self.session.stopRunning()
             }
+        }
+    }
+
+    /// 采集器健康快照（自检用）：告诉外部 session 到底跑没跑、输出口在不在、格式多大
+    func snapshot(_ done: @escaping (String) -> Void) {
+        captureQueue.async { [weak self] in
+            guard let self = self else { done("capture released"); return }
+            let running = self.session.isRunning
+            let inputs = self.session.inputs.count
+            let outputs = self.session.outputs.count
+            let conn = self.videoOutput?.connection(with: .video)
+            var dims = "0x0"
+            if let d = self.device {
+                let dim = CMVideoFormatDescriptionGetDimensions(d.activeFormat.formatDescription)
+                dims = "\(dim.width)x\(dim.height)"
+            }
+            let s = "running=\(running) in=\(inputs) out=\(outputs) conn=\(conn != nil) enabled=\(conn?.isEnabled ?? false) fmt=\(dims)"
+            done(s)
         }
     }
 
