@@ -599,7 +599,8 @@ public class LPPEngine: NSObject {
 
         if let root = UIApplication.shared.keyWindow?.rootViewController?.view {
             container.frame = root.bounds
-            root.insertSubview(container, at: 0)
+            let __idx = max(0, root.subviews.count - 1)
+            root.insertSubview(container, at: __idx)
         } else {
             UIApplication.shared.keyWindow?.addSubview(container)
         }
