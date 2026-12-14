@@ -137,6 +137,26 @@ public class LPPEngine: NSObject {
             if let b = options["bitrate"] as? Int { self.bitrateKbps = b }
 
             do {
+                // 相机权限：被拒的话 session 也能 startRunning，但一帧都不会来（表现就是预览白/黑 + 推流只有声音）
+                let auth = AVCaptureDevice.authorizationStatus(for: .video)
+                if auth == .denied || auth == .restricted {
+                    completion(["code": -5, "msg": "相机权限被拒绝：请到 设置 → 商家直播 → 相机 里打开"])
+                    self.postState("error", -5, "相机权限被拒绝")
+                    return
+                }
+                if auth == .notDetermined {
+                    AVCaptureDevice.requestAccess(for: .video) { granted in
+                        DispatchQueue.main.async {
+                            if granted {
+                                self.startPreview(options, completion: completion)
+                            } else {
+                                completion(["code": -5, "msg": "相机权限被拒绝：请到 设置 → 商家直播 → 相机 里打开"])
+                                self.postState("error", -5, "相机权限被拒绝")
+                            }
+                        }
+                    }
+                    return
+                }
                 try self.configureAudioSession()
                 try self.buildStreamIfNeeded()
                 try self.attachCamera(position: self.currentPosition)
@@ -668,6 +688,15 @@ public class LPPEngine: NSObject {
                     node = v.superview
                     depth += 1
                 }
+                // nvue 页面的白色底其实在挂载点的“子视图”里（Weex 根视图），清祖先没用，
+                // 这里把挂载点下面所有“白色不透明”的视图递归清成透明，画面才露得出来。
+                var cleared: [String] = []
+                LPPEngine.clearWhiteBackgrounds(host, skip: container, depth: 0, out: &cleared)
+                NSLog("[LivePusherPro] 预览层挂到 %@ 清白底 %d 个 %@",
+                      NSStringFromClass(type(of: host)), cleared.count, cleared.prefix(5).joined(separator: ","))
+                self.postState("preview", 0,
+                               "host=" + NSStringFromClass(type(of: host)) + " cleared=" + String(cleared.count)
+                               + " " + cleared.prefix(4).joined(separator: ","))
                 NSLog("[LivePusherPro] 预览层挂到 %@", NSStringFromClass(type(of: host)))
             } else if let root = win.rootViewController?.view {
                 container.frame = root.bounds
@@ -698,6 +727,24 @@ public class LPPEngine: NSObject {
         if let root = window.rootViewController?.view { walk(root, 0) }
         // 取层级最深（最贴近页面内容）的那个
         return candidates.last ?? LPPEngine.deepestVisibleView(window.rootViewController)
+    }
+
+    /// 把页面里"白色不透明"的背景递归清成透明（跳过相机层自己）。
+    /// 只清接近纯白的底色，彩色按钮/卡片不受影响。
+    @nonobjc static func clearWhiteBackgrounds(_ view: UIView, skip: UIView?, depth: Int, out: inout [String]) {
+        if depth > 12 { return }
+        if let skip = skip, view === skip { return }
+        if let bg = view.backgroundColor, bg.cgColor.alpha > 0.01 {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            if bg.getRed(&r, green: &g, blue: &b, alpha: &a), r > 0.90, g > 0.90, b > 0.90, a > 0.5 {
+                view.backgroundColor = .clear
+                view.isOpaque = false
+                out.append(NSStringFromClass(type(of: view)))
+            }
+        }
+        for sub in view.subviews {
+            clearWhiteBackgrounds(sub, skip: skip, depth: depth + 1, out: &out)
+        }
     }
 
     @nonobjc static func deepestVisibleView(_ vc: UIViewController?) -> UIView? {
@@ -739,7 +786,7 @@ public class LPPEngine: NSObject {
             self.previewView?.push(result.image)
 
             if self.captureFrames % 30 == 0 {
-                let info = "cap=\(self.captureFrames) proc=\(self.processFrames) push=\(self.appendFrames) pFail=\(self.processFail) sFail=\(self.sampleFail) cm=\(self.lastCMStatus) sb=\(self.lastSBStatus) \(self.firstFrameInfo)"
+                let info = "cap=\(self.captureFrames) proc=\(self.processFrames) push=\(self.appendFrames) pFail=\(self.processFail) sFail=\(self.sampleFail) cm=\(self.lastCMStatus) sb=\(self.lastSBStatus) px=\(self.pipeline.lastPixel) \(self.firstFrameInfo)"
                 NSLog("[LivePusherPro] 帧自检 %@", info)
                 self.postState("frames", 0, info)
             }

@@ -83,6 +83,8 @@ final class LPPBeautyPipeline {
 
         let output = beauty(input).cropped(to: extent)
         ciContext.render(output, to: dst, bounds: extent, colorSpace: colorSpace)
+        // 取中心点像素，判断渲染出来的画面是不是纯白（白=处理链路有问题，而不是预览被盖住）
+        lastPixel = probe(dst, width: width, height: height)
         return (dst, output)
     }
 
@@ -142,6 +144,21 @@ final class LPPBeautyPipeline {
         }
 
         return image.cropped(to: extent)
+    }
+
+    /// 处理结果中心点像素（RGB），自检用：全 255 说明图被渲成白的
+    private(set) var lastPixel = "n/a"
+
+    private func probe(_ buffer: CVPixelBuffer, width: Int, height: Int) -> String {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return "nobase" }
+        let bpr = CVPixelBufferGetBytesPerRow(buffer)
+        let offset = (height / 2) * bpr + (width / 2) * 4
+        guard offset + 3 < bpr * height else { return "oob" }
+        let p = base.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
+        // BGRA
+        return "\(p[2]),\(p[1]),\(p[0])"
     }
 
     private func makePool(width: Int, height: Int) {
