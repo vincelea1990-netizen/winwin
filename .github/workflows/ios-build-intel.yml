@@ -1,0 +1,106 @@
+name: ios-framework-intel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-13
+    timeout-minutes: 75
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 选择 Xcode
+        run: |
+          set -e
+          hasIOS() { xcodebuild -showsdks 2>/dev/null | grep -q iphoneos; }
+          for p in /Applications/Xcode.app /Applications/Xcode_16.2.app /Applications/Xcode_16.0.app /Applications/Xcode_15.4.app /Applications/Xcode_15.0.app; do
+            [ -d "$p" ] || continue
+            sudo xcode-select -s "$p"
+            if hasIOS; then echo "使用 $p"; break; fi
+            echo "$p 里没有 iOS SDK，继续找"
+          done
+          if ! hasIOS; then
+            echo "所有 Xcode 都没有 iOS SDK，尝试下载 iOS 平台（较慢）"
+            sudo xcodebuild -downloadPlatform iOS || true
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks
+          hasIOS || { echo "::error::找不到可用的 iOS SDK"; exit 1; }
+
+      - name: 检查 DCloud 头文件
+        run: |
+          if ! find ci-include -name DCUniModule.h | grep -q .; then
+            echo "::error::ci-include 目录里缺少 DCUniModule.h"
+            exit 1
+          fi
+          find ci-include -name DCUniModule.h
+
+      - name: 安装 XcodeGen
+        run: |
+          set -e
+          if command -v xcodegen >/dev/null 2>&1; then
+            echo "已预装 xcodegen"; xcodegen --version; exit 0
+          fi
+          if brew install xcodegen; then
+            xcodegen --version
+            exit 0
+          fi
+          echo "brew 安装失败，改用官方二进制"
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.43.0/xcodegen.zip
+          unzip -q -o /tmp/xcodegen.zip -d /tmp/xg
+          BIN=$(find /tmp/xg -name xcodegen -type f -perm +111 | head -1)
+          echo "$(dirname "$BIN")" >> "$GITHUB_PATH"
+          "$BIN" --version
+
+      - name: 生成 Xcode 工程
+        run: xcodegen generate
+
+      - name: 编译 framework
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project LivePusherPro.xcodeproj \
+            -scheme LivePusherPro \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO
+
+      - name: 打包与自检
+        run: |
+          set -e
+          OUT=build/Build/Products/Release-iphoneos
+          echo "== 产物目录 =="
+          ls -la "$OUT"
+          mkdir -p pkg/ios
+          cp -R "$OUT/LivePusherPro.framework" pkg/ios/
+          if [ -d "$OUT/HaishinKit.framework" ]; then
+            cp -R "$OUT/HaishinKit.framework" pkg/ios/
+            echo "HaishinKit 为动态库，已一并打包"
+          else
+            echo "HaishinKit 为静态库，已链入主 framework"
+          fi
+          echo "== 架构 =="
+          lipo -info pkg/ios/LivePusherPro.framework/LivePusherPro
+          echo "== 动态依赖 =="
+          otool -L pkg/ios/LivePusherPro.framework/LivePusherPro | head -20
+          echo "== 模块类符号 =="
+          nm -gU pkg/ios/LivePusherPro.framework/LivePusherPro 2>/dev/null | grep -i "LivePusherProModule" \
+            || echo "(未找到 LivePusherProModule 符号，说明类被优化掉了，需要在 project.yml 加 -ObjC 或强制引用)"
+          cd pkg && zip -qry livepusherpro-ios.zip ios && ls -lh livepusherpro-ios.zip
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: livepusherpro-ios
+          path: pkg/livepusherpro-ios.zip
+          retention-days: 30
